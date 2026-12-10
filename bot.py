@@ -457,7 +457,12 @@ if __name__ == "__main__":
     if not HEADERS["APCA-API-KEY-ID"]:
         sys.exit("Missing APCA_API_KEY_ID / APCA_API_SECRET_KEY (set them as GitHub secrets).")
     mode = sys.argv[1] if len(sys.argv) > 1 else "live"
-    if mode == "replay":
+    if mode == "ping":
+        if not NTFY_TOPIC:
+            sys.exit("NTFY_TOPIC secret is not set.")
+        notify("Paper bot test", "Notifications are working. First real alerts after 10:00 AM ET on a trading day.")
+        print("Test notification sent.")
+    elif mode == "replay":
         replay(date.fromisoformat(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None)
     else:
         live()
