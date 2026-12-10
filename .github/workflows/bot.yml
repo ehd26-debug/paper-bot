@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "replay = test on a past day, live = trade today"
+        description: "replay = test on a past day, ping = test phone notification, live = trade today"
         default: "replay"
       date:
         description: "Replay date YYYY-MM-DD (leave blank for the last session)"
