@@ -1,0 +1,51 @@
+name: Paper trading bot
+
+on:
+  schedule:
+    # GitHub uses UTC. One of these lands at ~9:55 ET in winter, the other in summer;
+    # the bot ignores the one that falls outside 9:50-11:00 ET.
+    - cron: "55 13 * * 1-5"
+    - cron: "55 14 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "replay = test on a past day, live = trade today"
+        default: "replay"
+      date:
+        description: "Replay date YYYY-MM-DD (leave blank for the last session)"
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: paper-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Run bot
+        env:
+          APCA_API_KEY_ID: ${{ secrets.APCA_API_KEY_ID }}
+          APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
+          MODE: ${{ github.event.inputs.mode || 'live' }}
+          RUN_DATE: ${{ github.event.inputs.date }}
+        run: python bot.py "$MODE" "$RUN_DATE"
+      - name: Save trade log
+        if: always()
+        run: |
+          if [ -f trades.csv ] && [ -n "$(git status --porcelain trades.csv)" ]; then
+            git config user.name "paper-bot"
+            git config user.email "paper-bot@users.noreply.github.com"
+            git add trades.csv
+            git commit -m "Trade log $(date -u +%F)"
+            git push
+          fi
