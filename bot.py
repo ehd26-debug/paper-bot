@@ -284,6 +284,20 @@ def feed_in_order(engine, bars_by_sym, done, now=None):
 
 
 # ───────────────────────── Logging ─────────────────────────
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
+
+
+def notify(title, msg):
+    """Phone push via the free ntfy app (only if NTFY_TOPIC is set). Never breaks the bot."""
+    if not NTFY_TOPIC:
+        return
+    try:
+        requests.post(f"https://ntfy.sh/{NTFY_TOPIC}", data=msg.encode("utf-8"),
+                      headers={"Title": title.encode("utf-8")}, timeout=10)
+    except Exception as e:
+        print(f"notify failed: {e}", flush=True)
+
+
 def log(msg):
     print(f"[{datetime.now(ET):%H:%M:%S}] {msg}", flush=True)
 
@@ -365,6 +379,10 @@ def live():
             log(f"      option {tr['option']} ask {tr['opt_entry_ask']}")
         except Exception as e:
             log(f"      option lookup failed: {e}")
+        side = "LONG" if tr["dir"] == 1 else "SHORT"
+        opt = f"\nOption {tr['option']} ask {tr['opt_entry_ask']}" if tr.get("option") else ""
+        notify(f"OPEN {strat} {sym} {side}",
+               f"Entry {tr['entry']:.2f} | stop {tr['stop']:.2f} | target {tr['target']:.2f}{opt}")
 
     def on_close(sym, strat, tr):
         try:
@@ -374,6 +392,10 @@ def live():
         except Exception as e:
             log(f"      option quote failed: {e}")
         write_row(sym, strat, tr)
+        ask, bid = tr.get("opt_entry_ask"), tr.get("opt_exit_bid")
+        opt = f" | option {bid / ask - 1:+.0%}" if ask and bid is not None else ""
+        mark = "WIN" if tr["R"] > 0 else "LOSS"
+        notify(f"{mark} {strat} {sym} {tr['R']:+.2f}R", f"{tr['exit_reason']} at {tr['exit']:.2f}{opt}")
 
     eng = Engine(today, pm, force, on_open, on_close)
     done = set()
@@ -394,6 +416,12 @@ def live():
         time.sleep(max(10, wait))
     eng.close_all(last)
     log(f"Done for the day: {len(eng.closed)} trades closed.")
+    lines = []
+    for strat in STRATEGIES:
+        rs = [tr["R"] for _, s_, tr in eng.closed if s_ == strat]
+        if rs:
+            lines.append(f"{strat}: {len(rs)} trades, {sum(1 for r in rs if r > 0)} wins, total {sum(rs):+.1f}R")
+    notify(f"Day done: {len(eng.closed)} trades", "\n".join(lines) or "No trades today.")
 
 
 def replay(day=None):
