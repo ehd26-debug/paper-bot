@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""
+Bolt-style setup paper-trading bot (no real money, no orders placed).
+
+Runs during market hours, watches 5-minute bars, and logs every signal of three strategies:
+  A        - rejection at a key level (premarket high/low or morning-move Fib 0%), both directions
+  A+mkt    - same signal, but only shorts when QQQ is below its VWAP and longs when above
+  Control  - dumb baseline: at 10:15 ET, trade in the direction of the move since the 9:30 open
+
+Each trade gets a stop (just past the signal candle) and a target (next level, or 1.5R), like the
+TradingView script. For live runs it also records an at-the-money option (nearest expiry):
+its ASK at entry and BID at exit, so the option return is a realistic "what you'd have paid/received".
+
+Modes:
+  python bot.py live              -> run today's session (used by the scheduled GitHub Action)
+  python bot.py replay            -> replay the most recent finished session (test, no options)
+  python bot.py replay 2026-12-08 -> replay a specific date
+"""
+import csv
+import os
+import sys
+import time
+from datetime import date, datetime, time as dtime, timedelta
+from zoneinfo import ZoneInfo
+
+import requests
+
+ET = ZoneInfo("America/New_York")
+TICKERS = ["NVDA", "TSLA", "AMD", "META", "AMZN", "AAPL", "MU", "JPM"]
+MARKET = "QQQ"
+STRATEGIES = ["A", "A+mkt", "Control"]
+
+DATA = "https://data.alpaca.markets"
+TRADING = "https://paper-api.alpaca.markets"
+HEADERS = {
+    "APCA-API-KEY-ID": os.environ.get("APCA_API_KEY_ID", ""),
+    "APCA-API-SECRET-KEY": os.environ.get("APCA_API_SECRET_KEY", ""),
+}
+
+# Settings (same defaults as the TradingView script)
+FIB_START, FIB_END = dtime(9, 30), dtime(10, 0)
+ENTRY_START, ENTRY_END = dtime(10, 0), dtime(12, 45)
+CONTROL_BAR = dtime(10, 10)          # control enters at the close of the 10:10-10:15 bar
+MAX_TRADES = 2                       # per strategy, per ticker, per day
+STOP_BUF_PCT = 0.03                  # stop buffer past the signal candle, in %
+MIN_RR = 1.0                         # target level must be at least this many R away
+FALLBACK_R = 1.5                     # otherwise target = 1.5R
+BAR = timedelta(minutes=5)
+
+TRADES_CSV = "trades.csv"
+FIELDS = ["date", "strategy", "ticker", "direction", "entry_time", "entry", "stop", "target",
+          "exit_time", "exit", "exit_reason", "R", "option", "opt_entry_ask", "opt_exit_bid", "opt_return"]
+
+
+# ───────────────────────── API helpers ─────────────────────────
+def api_get(url, params=None):
+    for attempt in range(5):
+        r = requests.get(url, headers=HEADERS, params=params, timeout=30)
+        if r.status_code == 429:                       # rate limited: back off
+            time.sleep(5 * (attempt + 1))
+            continue
+        if r.status_code >= 400:
+            raise RuntimeError(f"{r.status_code} from {url}: {r.text[:300]}")
+        return r.json()
+    raise RuntimeError(f"Rate limited too many times: {url}")
+
+
+def get_bars(symbols, start, end, feed):
+    """5-minute bars per symbol, as dicts with ET bar-start times."""
+    out = {s: [] for s in symbols}
+    token = None
+    while True:
+        p = {"symbols": ",".join(symbols), "timeframe": "5Min", "start": start.isoformat(),
+             "end": end.isoformat(), "feed": feed, "limit": 10000, "adjustment": "raw", "sort": "asc"}
+        if token:
+            p["page_token"] = token
+        j = api_get(f"{DATA}/v2/stocks/bars", p)
+        for sym, rows in (j.get("bars") or {}).items():
+            for b in rows:
+                t = datetime.fromisoformat(b["t"].replace("Z", "+00:00")).astimezone(ET)
+                out[sym].append({"t": t, "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"], "v": b["v"]})
+        token = j.get("next_page_token")
+        if not token:
+            return out
+
+
+def get_premarket(day):
+    """Premarket high/low per symbol from consolidated (SIP) data, 4:00-9:30 ET."""
+    start = datetime.combine(day, dtime(4, 0), ET)
+    end = datetime.combine(day, dtime(9, 30), ET)
+    bars = get_bars(TICKERS + [MARKET], start, end, "sip")
+    return {s: (max(b["h"] for b in bl), min(b["l"] for b in bl)) if bl else (None, None)
+            for s, bl in bars.items()}
+
+
+def get_calendar(start, end):
+    return api_get(f"{TRADING}/v2/calendar", {"start": start.isoformat(), "end": end.isoformat()})
+
+
+def pick_option(sym, price, is_call, today):
+    """At-the-money option at the nearest expiration (0DTE if it exists)."""
+    p = {"underlying_symbols": sym, "type": "call" if is_call else "put", "status": "active",
+         "expiration_date_gte": today.isoformat(),
+         "expiration_date_lte": (today + timedelta(days=10)).isoformat(),
+         "strike_price_gte": f"{price * 0.95:.2f}", "strike_price_lte": f"{price * 1.05:.2f}",
+         "limit": 1000}
+    cs = api_get(f"{TRADING}/v2/options/contracts", p).get("option_contracts") or []
+    if not cs:
+        return None
+    exp = min(c["expiration_date"] for c in cs)
+    cs = [c for c in cs if c["expiration_date"] == exp]
+    return min(cs, key=lambda c: abs(float(c["strike_price"]) - price))["symbol"]
+
+
+def option_quote(symbol):
+    j = api_get(f"{DATA}/v1beta1/options/quotes/latest", {"symbols": symbol, "feed": "indicative"})
+    return (j.get("quotes") or {}).get(symbol)
+
+
+# ───────────────────────── Strategy engine ─────────────────────────
+class TickerState:
+    def __init__(self, pm_high, pm_low):
+        self.pmH, self.pmL = pm_high, pm_low
+        self.aH = self.aL = None
+        self.aHi = self.aLi = None
+        self.n = 0                      # bar counter
+        self.open930 = None
+        self.pv = self.vol = 0.0        # for VWAP
+        self.vwap = None
+        self.open_trades = {}           # strategy -> trade dict
+        self.count = {s: 0 for s in STRATEGIES}
+
+    def fib(self):
+        if self.aH is None:
+            return None
+        down = self.aHi < self.aLi                       # high came first -> move was down
+        f0, f100 = (self.aL, self.aH) if down else (self.aH, self.aL)
+        return {"f0": f0, "f382": f0 + (f100 - f0) * 0.382, "f50": f0 + (f100 - f0) * 0.5,
+                "f618": f0 + (f100 - f0) * 0.618, "f100": f100}
+
+
+def rej_down(b, x):
+    return x is not None and b["h"] >= x and b["c"] < x and b["c"] < b["o"]
+
+
+def rej_up(b, x):
+    return x is not None and b["l"] <= x and b["c"] > x and b["c"] > b["o"]
+
+
+class Engine:
+    def __init__(self, day, premarket, force_exit, on_open=None, on_close=None):
+        self.day = day
+        self.force_exit = force_exit          # bar START time at whose close everything is exited
+        self.state = {s: TickerState(*premarket.get(s, (None, None))) for s in TICKERS + [MARKET]}
+        self.on_open, self.on_close = on_open, on_close
+        self.closed = []
+
+    def process(self, sym, b):
+        st = self.state[sym]
+        t = b["t"].time()
+        st.n += 1
+        if st.open930 is None and t >= FIB_START:
+            st.open930 = b["o"]
+        if t >= FIB_START:                                   # regular-session VWAP
+            tp = (b["h"] + b["l"] + b["c"]) / 3
+            st.pv += tp * b["v"]
+            st.vol += b["v"]
+            st.vwap = st.pv / st.vol if st.vol else b["c"]
+        if FIB_START <= t < FIB_END:                         # build the morning-move range
+            if st.aH is None or b["h"] > st.aH:
+                st.aH, st.aHi = b["h"], st.n
+            if st.aL is None or b["l"] < st.aL:
+                st.aL, st.aLi = b["l"], st.n
+            return
+        if sym == MARKET:
+            return
+
+        # 1) exits for trades opened on earlier bars (stop checked first = conservative)
+        for strat, tr in list(st.open_trades.items()):
+            risk = abs(tr["entry"] - tr["stop"])
+            px, reason = None, None
+            if tr["dir"] == 1:
+                if b["l"] <= tr["stop"]:
+                    px, reason = tr["stop"], "stop"
+                elif b["h"] >= tr["target"]:
+                    px, reason = tr["target"], "target"
+            else:
+                if b["h"] >= tr["stop"]:
+                    px, reason = tr["stop"], "stop"
+                elif b["l"] <= tr["target"]:
+                    px, reason = tr["target"], "target"
+            if px is None and t >= self.force_exit:
+                px, reason = b["c"], "end of day"
+            if px is not None:
+                self._close(sym, strat, tr, px, b["t"] + BAR, reason, risk)
+
+        # 2) entries
+        if t < ENTRY_START:
+            return
+        f = st.fib()
+        in_window = ENTRY_START <= t < ENTRY_END
+        a_long = rej_up(b, st.pmL) or (f is not None and rej_up(b, f["f0"]))
+        a_short = rej_down(b, st.pmH) or (f is not None and rej_down(b, f["f0"]))
+        mkt = self.state[MARKET]
+        mkt_up = mkt.vwap is not None and mkt.last_close is not None and mkt.last_close > mkt.vwap
+        mkt_dn = mkt.vwap is not None and mkt.last_close is not None and mkt.last_close < mkt.vwap
+
+        wants = {}
+        if in_window:
+            if a_long:
+                wants["A"] = 1
+            elif a_short:
+                wants["A"] = -1
+            if a_long and mkt_up:
+                wants["A+mkt"] = 1
+            elif a_short and mkt_dn:
+                wants["A+mkt"] = -1
+        if t == CONTROL_BAR and st.open930 is not None and b["c"] != st.open930:
+            wants["Control"] = 1 if b["c"] > st.open930 else -1
+
+        levels = [st.pmH, st.pmL] + (list(f.values()) if f else [])
+        levels = [x for x in levels if x is not None]
+        for strat, d in wants.items():
+            if strat in st.open_trades or st.count[strat] >= MAX_TRADES:
+                continue
+            entry = b["c"]
+            buf = entry * STOP_BUF_PCT / 100
+            stop = b["l"] - buf if d == 1 else b["h"] + buf
+            risk = abs(entry - stop)
+            if risk <= 0:
+                continue
+            target = None
+            if strat != "Control":
+                cands = [x for x in levels if (x >= entry + risk * MIN_RR if d == 1 else x <= entry - risk * MIN_RR)]
+                if cands:
+                    target = min(cands) if d == 1 else max(cands)
+            if target is None:
+                target = entry + d * risk * FALLBACK_R
+            tr = {"dir": d, "entry": entry, "stop": stop, "target": target,
+                  "entry_time": b["t"] + BAR, "option": None, "opt_entry_ask": None}
+            st.open_trades[strat] = tr
+            st.count[strat] += 1
+            log(f"OPEN  {strat:7} {sym:5} {'LONG ' if d == 1 else 'SHORT'} @ {entry:.2f}  "
+                f"stop {stop:.2f}  target {target:.2f}")
+            if self.on_open:
+                self.on_open(sym, strat, tr)
+
+    def _close(self, sym, strat, tr, px, when, reason, risk):
+        r = (px - tr["entry"]) / risk if tr["dir"] == 1 else (tr["entry"] - px) / risk
+        tr.update({"exit": px, "exit_time": when, "exit_reason": reason, "R": r})
+        del self.state[sym].open_trades[strat]
+        if self.on_close:
+            self.on_close(sym, strat, tr)
+        log(f"CLOSE {strat:7} {sym:5} {reason:10} R = {r:+.2f}")
+        self.closed.append((sym, strat, tr))
+
+    def feed(self, sym, b):
+        self.process(sym, b)
+        self.state[sym].last_close = b["c"]
+
+    def close_all(self, last_bars):
+        for sym in TICKERS:
+            st = self.state[sym]
+            for strat, tr in list(st.open_trades.items()):
+                lb = last_bars.get(sym)
+                if lb:
+                    self._close(sym, strat, tr, lb["c"], lb["t"] + BAR, "end of day",
+                                abs(tr["entry"] - tr["stop"]))
+
+
+TickerState.last_close = None
+
+
+def feed_in_order(engine, bars_by_sym, done, now=None):
+    """Feed completed, unseen bars in time order; QQQ first at each timestamp."""
+    items = []
+    for sym, bl in bars_by_sym.items():
+        for b in bl:
+            if (now is None or b["t"] + BAR <= now) and (sym, b["t"]) not in done:
+                items.append((b["t"], 0 if sym == MARKET else 1, sym, b))
+    for _, _, sym, b in sorted(items, key=lambda x: (x[0], x[1], x[2])):
+        done.add((sym, b["t"]))
+        engine.feed(sym, b)
+
+
+# ───────────────────────── Logging ─────────────────────────
+def log(msg):
+    print(f"[{datetime.now(ET):%H:%M:%S}] {msg}", flush=True)
+
+
+def write_row(sym, strat, tr):
+    new = not os.path.exists(TRADES_CSV)
+    with open(TRADES_CSV, "a", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=FIELDS)
+        if new:
+            w.writeheader()
+        ask, bid = tr.get("opt_entry_ask"), tr.get("opt_exit_bid")
+        w.writerow({
+            "date": tr["entry_time"].date().isoformat(), "strategy": strat, "ticker": sym,
+            "direction": "Long" if tr["dir"] == 1 else "Short",
+            "entry_time": f"{tr['entry_time']:%H:%M}", "entry": f"{tr['entry']:.2f}",
+            "stop": f"{tr['stop']:.2f}", "target": f"{tr['target']:.2f}",
+            "exit_time": f"{tr['exit_time']:%H:%M}", "exit": f"{tr['exit']:.2f}",
+            "exit_reason": tr["exit_reason"], "R": f"{tr['R']:.2f}",
+            "option": tr.get("option") or "",
+            "opt_entry_ask": f"{ask:.2f}" if ask else "", "opt_exit_bid": f"{bid:.2f}" if bid is not None else "",
+            "opt_return": f"{bid / ask - 1:.3f}" if ask and bid is not None else "",
+        })
+
+
+def summary_table(rows):
+    lines = ["| Strategy | Direction | Trades | Win % | Avg R | Avg option return |",
+             "|---|---|---|---|---|---|"]
+    for strat in STRATEGIES:
+        for d in ["Long", "Short", "All"]:
+            sel = [r for r in rows if r["strategy"] == strat and (d == "All" or r["direction"] == d)]
+            if not sel:
+                continue
+            rs = [float(r["R"]) for r in sel]
+            opts = [float(r["opt_return"]) for r in sel if r.get("opt_return")]
+            win = 100 * sum(1 for x in rs if x > 0) / len(rs)
+            opt = f"{100 * sum(opts) / len(opts):+.0f}% ({len(opts)})" if opts else "-"
+            lines.append(f"| {strat} | {d} | {len(rs)} | {win:.0f}% | {sum(rs) / len(rs):+.2f} | {opt} |")
+    return "\n".join(lines)
+
+
+def write_summary():
+    if not os.path.exists(TRADES_CSV):
+        return
+    with open(TRADES_CSV) as fh:
+        rows = list(csv.DictReader(fh))
+    text = f"## All trades logged so far ({len(rows)})\n\n" + summary_table(rows) + "\n"
+    print(text)
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a") as fh:
+            fh.write(text)
+
+
+# ───────────────────────── Modes ─────────────────────────
+def live():
+    now = datetime.now(ET)
+    today = now.date()
+    cal = get_calendar(today, today)
+    if not cal or cal[0]["date"] != today.isoformat():
+        log("Market closed today. Nothing to do.")
+        return
+    if not (dtime(9, 50) <= now.time() <= dtime(11, 0)):
+        log(f"Started at {now:%H:%M} ET, outside the 9:50-11:00 start window. Exiting.")
+        return
+    close_t = dtime.fromisoformat(cal[0]["close"])
+    force = (datetime.combine(today, close_t) - timedelta(minutes=15)).time()   # 15:45 bar -> exit 15:50
+    stop_at = datetime.combine(today, force, ET) + timedelta(minutes=6, seconds=30)
+
+    while datetime.now(ET) < datetime.combine(today, dtime(9, 55), ET):
+        time.sleep(15)
+    pm = get_premarket(today)
+    log("Premarket levels: " + ", ".join(f"{s} {h:.2f}/{l:.2f}" for s, (h, l) in pm.items() if h))
+
+    def on_open(sym, strat, tr):
+        try:
+            tr["option"] = pick_option(sym, tr["entry"], tr["dir"] == 1, today)
+            q = option_quote(tr["option"]) if tr["option"] else None
+            tr["opt_entry_ask"] = q.get("ap") if q and q.get("ap") else None
+            log(f"      option {tr['option']} ask {tr['opt_entry_ask']}")
+        except Exception as e:
+            log(f"      option lookup failed: {e}")
+
+    def on_close(sym, strat, tr):
+        try:
+            if tr.get("option"):
+                q = option_quote(tr["option"])
+                tr["opt_exit_bid"] = q.get("bp") if q else None
+        except Exception as e:
+            log(f"      option quote failed: {e}")
+        write_row(sym, strat, tr)
+
+    eng = Engine(today, pm, force, on_open, on_close)
+    done = set()
+    session_start = datetime.combine(today, dtime(9, 30), ET)
+    last = {}
+    while datetime.now(ET) < stop_at:
+        try:
+            now = datetime.now(ET)
+            bars = get_bars(TICKERS + [MARKET], session_start, now, "iex")
+            for s, bl in bars.items():
+                if bl:
+                    last[s] = bl[-1]
+            feed_in_order(eng, bars, done, now)
+        except Exception as e:
+            log(f"Data error (will retry next bar): {e}")
+        nxt = datetime.now(ET)
+        wait = (BAR.total_seconds() - (nxt.minute % 5) * 60 - nxt.second) + 20   # 20s after each bar closes
+        time.sleep(max(10, wait))
+    eng.close_all(last)
+    log(f"Done for the day: {len(eng.closed)} trades closed.")
+
+
+def replay(day=None):
+    if day is None:
+        today = datetime.now(ET).date()
+        cal = get_calendar(today - timedelta(days=10), today)
+        sessions = [c for c in cal if date.fromisoformat(c["date"]) < today
+                    or datetime.now(ET).time() > dtime(16, 30)]
+        c = sessions[-1]
+    else:
+        cal = get_calendar(day, day)
+        if not cal or cal[0]["date"] != day.isoformat():
+            log(f"{day} was not a trading day.")
+            return
+        c = cal[0]
+    d = date.fromisoformat(c["date"])
+    close_t = dtime.fromisoformat(c["close"])
+    force = (datetime.combine(d, close_t) - timedelta(minutes=15)).time()
+    log(f"Replaying {d} (test only: nothing is written to trades.csv, no option prices)")
+    pm = get_premarket(d)
+    bars = get_bars(TICKERS + [MARKET], datetime.combine(d, dtime(9, 30), ET),
+                    datetime.combine(d, close_t, ET), "sip")
+    log(f"Got bars for {sum(1 for v in bars.values() if v)} of {len(bars)} symbols")
+    eng = Engine(d, pm, force)
+    feed_in_order(eng, bars, set())
+    eng.close_all({s: bl[-1] for s, bl in bars.items() if bl})
+    rows = [{"strategy": st, "direction": "Long" if tr["dir"] == 1 else "Short", "R": tr["R"], "opt_return": ""}
+            for _, st, tr in eng.closed]
+    print(f"\nReplay of {d}: {len(rows)} trades\n" + (summary_table(rows) if rows else "No trades."))
+
+
+if __name__ == "__main__":
+    if not HEADERS["APCA-API-KEY-ID"]:
+        sys.exit("Missing APCA_API_KEY_ID / APCA_API_SECRET_KEY (set them as GitHub secrets).")
+    mode = sys.argv[1] if len(sys.argv) > 1 else "live"
+    if mode == "replay":
+        replay(date.fromisoformat(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None)
+    else:
+        live()
+        write_summary()
