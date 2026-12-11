@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper Bot Tracker</title>
+<style>
+  :root { --bg:#0e1117; --card:#161b22; --line:#30363d; --text:#e6edf3; --mute:#8b949e;
+          --green:#3fb950; --red:#f85149; --blue:#58a6ff; --amber:#d29922; --purple:#bc8cff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Arial,sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:20px 16px 60px; }
+  h1 { font-size:22px; margin:0; }
+  h2 { font-size:16px; margin:0 0 12px; }
+  .sub { color:var(--mute); font-size:13px; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:end; justify-content:space-between; margin-bottom:18px; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .seg button { background:none; border:0; color:var(--mute); padding:7px 12px; font:inherit; font-size:13px; cursor:pointer; }
+  .seg button.on { background:var(--blue); color:#0b0f14; font-weight:600; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:14px; }
+  .kpi .label { color:var(--mute); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  .kpi .val { font-size:24px; font-weight:650; margin-top:4px; font-variant-numeric:tabular-nums; }
+  .kpi .note { color:var(--mute); font-size:12px; margin-top:2px; }
+  .pos { color:var(--green); } .neg { color:var(--red); }
+  .tablewrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13.5px; font-variant-numeric:tabular-nums; }
+  th, td { padding:7px 8px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--mute); font-weight:500; font-size:12px; }
+  td.l, th.l { text-align:left; }
+  .chart { width:100%; }
+  .legend { display:flex; flex-wrap:wrap; gap:14px; font-size:12.5px; color:var(--mute); margin-top:6px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; vertical-align:-1px; }
+  .empty { color:var(--mute); font-size:13.5px; padding:10px 0; }
+  .two { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
+  .two .card { margin-bottom:0; }
+  .tip { position:fixed; pointer-events:none; background:#0b0f14; border:1px solid var(--line); border-radius:6px; padding:6px 8px; font-size:12px; display:none; z-index:9; }
+  .pill { font-size:11.5px; padding:2px 7px; border-radius:99px; border:1px solid var(--line); color:var(--mute); }
+  footer { color:var(--mute); font-size:12px; margin-top:24px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Paper Bot Tracker</h1>
+      <div class="sub" id="updated">Loading…</div>
+    </div>
+    <div class="seg" id="basket">
+      <button data-b="core" class="on">Core 8</button>
+      <button data-b="research">Research</button>
+      <button data-b="all">All</button>
+    </div>
+  </header>
+
+  <section class="card">
+    <h2>Paper account · A+mkt · shares</h2>
+    <div class="grid" id="kpis"></div>
+    <svg class="chart" id="equity" height="220"></svg>
+    <div class="sub">Account equity at each day's close. Real paper orders, $20 risk per trade, $2,000 start. Core 8 stocks only.</div>
+  </section>
+
+  <section class="card">
+    <h2>Strategy scorecard</h2>
+    <div class="tablewrap"><table id="score"></table></div>
+    <div class="sub" style="margin-top:8px">R = result in multiples of risk (stop hit = −1R). Option % = at-the-money option, bought at the ask and sold at the bid; late price lookups excluded.</div>
+  </section>
+
+  <section class="card">
+    <h2>Cumulative R by strategy</h2>
+    <svg class="chart" id="cumr" height="240"></svg>
+    <div class="legend" id="cumlegend"></div>
+  </section>
+
+  <div class="two">
+    <section class="card">
+      <h2>Longs vs shorts</h2>
+      <div class="tablewrap"><table id="dirs"></table></div>
+    </section>
+    <section class="card">
+      <h2>What the paper account took (A+mkt signals)</h2>
+      <div class="tablewrap"><table id="capture"></table></div>
+    </section>
+  </div>
+  <div style="height:14px"></div>
+
+  <section class="card">
+    <h2>By stock</h2>
+    <div class="tablewrap"><table id="tickers"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Recent trades</h2>
+    <div class="tablewrap"><table id="recent"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Paper account by day</h2>
+    <div class="tablewrap"><table id="days"></table></div>
+  </section>
+
+  <footer>Reads trades.csv and paper_daily.csv from this repository, which the bot updates after each trading day. Paper trading only. Not financial advice.</footer>
+</main>
+<div class="tip" id="tip"></div>
+
+<script>
+const CORE = ["NVDA","TSLA","AMD","META","AMZN","AAPL","MU","JPM"];
+const STRATS = ["A","A+mkt","Control"];
+const COLORS = {"A":"#58a6ff","A+mkt":"#3fb950","Control":"#8b949e"};
+let TRADES = [], DAILY = [], BASKET = "core";
+
+function parseCSV(text) {
+  const rows = []; let row = [], cell = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i+1] === '"') { cell += '"'; i++; } else q = false; } else cell += c; }
+    else if (c === '"') q = true;
+    else if (c === ",") { row.push(cell); cell = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i+1] === "\n") i++; row.push(cell); rows.push(row); row = []; cell = ""; }
+    else cell += c;
+  }
+  if (cell !== "" || row.length) { row.push(cell); rows.push(row); }
+  const head = rows.shift() || [];
+  return rows.filter(r => r.length > 1).map(r => Object.fromEntries(head.map((h, i) => [h, r[i] ?? ""])));
+}
+async function load(name) {
+  try { const r = await fetch(name + "?t=" + Date.now(), {cache:"no-store"}); return r.ok ? parseCSV(await r.text()) : []; }
+  catch { return []; }
+}
+const num = v => (v === "" || v == null) ? null : Number(v);
+const fmtR = v => v == null || isNaN(v) ? "—" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(2) + "R";
+const fmtPct = v => v == null || isNaN(v) ? "—" : Math.round(v * 100) === 0 ? "0%" : (v > 0 ? "+" : "−") + Math.abs(v * 100).toFixed(0) + "%";
+const fmtUsd = (v, sign = true) => v == null || isNaN(v) ? "—" : (sign ? (v >= 0 ? "+" : "−") : "") + "$" + Math.abs(v).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+const cls = v => v == null || isNaN(v) || v === 0 ? "" : v > 0 ? "pos" : "neg";
+const basketOf = t => CORE.includes(t) ? "core" : "research";
+const inBasket = t => BASKET === "all" || basketOf(t.ticker) === BASKET;
+function el(tag, attrs = {}, text) { const e = document.createElement(tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+function table(id, head, rows, leftCols = 1) {
+  const t = document.getElementById(id); t.replaceChildren();
+  if (!rows.length) { const tr = el("tr"); const td = el("td", {class:"l"}, "No data yet."); td.style.color = "var(--mute)"; tr.append(td); t.append(tr); return; }
+  const tr = el("tr"); head.forEach((h, i) => tr.append(el("th", i < leftCols ? {class:"l"} : {}, h))); t.append(tr);
+  rows.forEach(r => { const tr = el("tr"); r.forEach((c, i) => { const td = el("td", i < leftCols ? {class:"l"} : {}, typeof c === "object" && c ? c.t : c); if (c && c.c) td.className += " " + c.c; tr.append(td); }); t.append(tr); });
+}
+function stats(rows) {
+  const rs = rows.map(r => num(r.R)).filter(v => v != null);
+  const opt = rows.filter(r => r.opt_return !== "" && r.opt_late !== "yes").map(r => num(r.opt_return));
+  return { n: rs.length, wins: rs.filter(v => v > 0).length, total: rs.reduce((a, b) => a + b, 0),
+           avg: rs.length ? rs.reduce((a, b) => a + b, 0) / rs.length : null,
+           optN: opt.length, optAvg: opt.length ? opt.reduce((a, b) => a + b, 0) / opt.length : null,
+           optWin: opt.length ? opt.filter(v => v > 0).length / opt.length : null };
+}
+const pctCell = (a, b) => b ? Math.round(100 * a / b) + "%" : "—";
+
+// ---------- tiny SVG charts ----------
+const tip = document.getElementById("tip");
+function lineChart(svgId, series, opts = {}) {
+  const svg = document.getElementById(svgId); svg.replaceChildren();
+  const W = svg.clientWidth || 600, H = +svg.getAttribute("height"), m = {l:52, r:12, t:10, b:26};
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const pts = series.flatMap(s => s.points);
+  if (!pts.length) { const t = document.createElementNS("http://www.w3.org/2000/svg","text"); t.setAttribute("x", 8); t.setAttribute("y", 24); t.setAttribute("fill","#8b949e"); t.setAttribute("font-size","13"); t.textContent = "No data yet."; svg.append(t); return; }
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y).concat(opts.baseline != null ? [opts.baseline] : []);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs); if (x0 === x1) { x0 -= 1; x1 += 1; }
+  let y0 = Math.min(...ys), y1 = Math.max(...ys); const pad = (y1 - y0) * 0.1 || 1; y0 -= pad; y1 += pad;
+  const X = x => m.l + (x - x0) / (x1 - x0) * (W - m.l - m.r), Y = y => m.t + (1 - (y - y0) / (y1 - y0)) * (H - m.t - m.b);
+  const NS = "http://www.w3.org/2000/svg", mk = (t, a) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); return e; };
+  for (let i = 0; i <= 4; i++) { const v = y0 + (y1 - y0) * i / 4, y = Y(v);
+    svg.append(mk("line", {x1:m.l, x2:W - m.r, y1:y, y2:y, stroke:"#30363d", "stroke-width":1}));
+    const t = mk("text", {x:m.l - 6, y:y + 4, fill:"#8b949e", "font-size":11, "text-anchor":"end"}); t.textContent = opts.yfmt ? opts.yfmt(v) : v.toFixed(1); svg.append(t); }
+  if (opts.baseline != null) svg.append(mk("line", {x1:m.l, x2:W - m.r, y1:Y(opts.baseline), y2:Y(opts.baseline), stroke:"#8b949e", "stroke-dasharray":"4 4"}));
+  (opts.xlabels || []).forEach(([x, label]) => { const t = mk("text", {x:X(x), y:H - 6, fill:"#8b949e", "font-size":11, "text-anchor":"middle"}); t.textContent = label; svg.append(t); });
+  series.forEach(s => {
+    if (!s.points.length) return;
+    svg.append(mk("path", {d: s.points.map((p, i) => (i ? "L" : "M") + X(p.x) + " " + Y(p.y)).join(" "), fill:"none", stroke:s.color, "stroke-width":2.2, "stroke-linejoin":"round"}));
+    s.points.forEach(p => { const c = mk("circle", {cx:X(p.x), cy:Y(p.y), r:s.points.length > 60 ? 2 : 3.5, fill:s.color});
+      c.addEventListener("mousemove", e => { tip.style.display = "block"; tip.style.left = Math.min(e.clientX + 12, innerWidth - 220) + "px"; tip.style.top = (e.clientY + 12) + "px"; tip.textContent = p.label; });
+      c.addEventListener("mouseleave", () => tip.style.display = "none"); svg.append(c); });
+  });
+}
+
+// ---------- render ----------
+function render() {
+  const T = TRADES.filter(inBasket);
+  const dates = [...new Set(TRADES.map(t => t.date))].sort();
+  document.getElementById("updated").textContent = dates.length
+    ? `${TRADES.length} trades logged · ${dates[0]} to ${dates[dates.length - 1]} · ${BASKET === "core" ? "Core 8 stocks" : BASKET === "research" ? "Research stocks" : "All stocks"}`
+    : "No trades logged yet. The bot writes its first results after a full trading day.";
+
+  // paper account
+  const k = document.getElementById("kpis"); k.replaceChildren();
+  const start = DAILY.length ? num(DAILY[0].start_equity) : null, end = DAILY.length ? num(DAILY[DAILY.length - 1].end_equity) : null;
+  const pnls = DAILY.map(d => num(d.day_pnl)), tot = start != null ? end - start : null;
+  const amk = TRADES.filter(t => t.strategy === "A+mkt" && CORE.includes(t.ticker) && t.paper);
+  const taken = amk.filter(t => /^(placed|shrunk)/.test(t.paper)).length;
+  [["Equity", end != null ? fmtUsd(end, false) : "—", start != null ? "started at " + fmtUsd(start, false) : "no paper days yet", ""],
+   ["Total P&L", fmtUsd(tot), start ? fmtPct(tot / start) + " on the account" : "", cls(tot)],
+   ["Days traded", DAILY.length, DAILY.length ? `${pnls.filter(v => v > 0).length} up · ${pnls.filter(v => v < 0).length} down` : "", ""],
+   ["Best day", DAILY.length ? fmtUsd(Math.max(...pnls)) : "—", DAILY.length ? "worst " + fmtUsd(Math.min(...pnls)) : "", DAILY.length ? cls(Math.max(...pnls)) : ""],
+   ["Signals taken", amk.length ? `${taken} of ${amk.length}` : "—", "A+mkt signals the account could afford", ""]]
+   .forEach(([l, v, n, c]) => { const d = el("div", {class:"card kpi"}); d.style.marginBottom = 0; d.append(el("div", {class:"label"}, l), el("div", {class:"val " + c}, v), el("div", {class:"note"}, n)); k.append(d); });
+  const eqPts = [];
+  if (DAILY.length) { eqPts.push({x:0, y:start, label:`Start: ${fmtUsd(start, false)}`}); DAILY.forEach((d, i) => eqPts.push({x:i + 1, y:num(d.end_equity), label:`${d.date}: ${fmtUsd(num(d.end_equity), false)} (${fmtUsd(num(d.day_pnl))} day)`})); }
+  lineChart("equity", [{color:"#3fb950", points:eqPts}], {baseline:start, yfmt:v => "$" + Math.round(v).toLocaleString(),
+    xlabels: DAILY.length ? [[0, "start"], [DAILY.length, DAILY[DAILY.length - 1].date.slice(5)]] : []});
+
+  // scorecard
+  table("score", ["Strategy", "Trades", "Win %", "Avg R", "Total R", "Option avg", "Option win %", "Option trades"],
+    STRATS.map(s => { const st = stats(T.filter(t => t.strategy === s));
+      return [s, st.n, pctCell(st.wins, st.n), {t:fmtR(st.avg), c:cls(st.avg)}, {t:fmtR(st.total), c:cls(st.total)},
+              {t:fmtPct(st.optAvg), c:cls(st.optAvg)}, st.optWin == null ? "—" : Math.round(st.optWin * 100) + "%", st.optN]; }).filter(r => r[1]));
+
+  // cumulative R
+  const ordered = [...T].sort((a, b) => (a.date + a.exit_time).localeCompare(b.date + b.exit_time));
+  const tradeDates = [...new Set(ordered.map(t => t.date))];
+  const series = STRATS.map(s => { let c = 0, i = 0; const pts = [{x:0, y:0, label:`${s}: start`}];
+    ordered.forEach((t, idx) => { if (t.strategy !== s) return; c += num(t.R) || 0; i++;
+      pts.push({x:idx + 1, y:c, label:`${s} · ${t.date} ${t.ticker} ${t.direction} ${fmtR(num(t.R))} → total ${fmtR(c)}`}); });
+    return {color:COLORS[s], points:pts.length > 1 ? pts : []}; });
+  lineChart("cumr", series, {baseline:0, yfmt:v => v.toFixed(1) + "R",
+    xlabels: tradeDates.length ? [[1, tradeDates[0].slice(5)], [ordered.length, tradeDates[tradeDates.length - 1].slice(5)]] : []});
+  const lg = document.getElementById("cumlegend"); lg.replaceChildren();
+  STRATS.forEach(s => { const sp = el("span"); const i = el("i"); i.style.background = COLORS[s]; sp.append(i, document.createTextNode(s)); lg.append(sp); });
+
+  // directions
+  const dirRows = [];
+  STRATS.forEach(s => ["Long", "Short"].forEach(d => { const st = stats(T.filter(t => t.strategy === s && t.direction === d));
+    if (st.n) dirRows.push([`${s} ${d.toLowerCase()}`, st.n, pctCell(st.wins, st.n), {t:fmtR(st.avg), c:cls(st.avg)}, {t:fmtPct(st.optAvg), c:cls(st.optAvg)}]); }));
+  table("dirs", ["", "Trades", "Win %", "Avg R", "Option avg"], dirRows);
+
+  // capture
+  const groups = {"Placed (full size)": r => /^placed/.test(r.paper), "Shrunk to fit": r => /^shrunk/.test(r.paper),
+    "Skipped: buying power": r => /buying power/.test(r.paper), "Skipped: stop too wide": r => /too wide/.test(r.paper),
+    "Skipped: late start": r => /late/.test(r.paper), "Failed": r => /^failed/.test(r.paper),
+    "Before paper orders began": r => !r.paper};
+  const amkB = T.filter(t => t.strategy === "A+mkt");
+  table("capture", ["Status", "Signals", "Avg R"], Object.entries(groups).map(([name, f]) => { const rs = amkB.filter(f); const st = stats(rs);
+    return [name, st.n, {t:fmtR(st.avg), c:cls(st.avg)}]; }).filter(r => r[1]));
+
+  // tickers
+  const tick = [...new Set(T.map(t => t.ticker))].sort();
+  table("tickers", ["Stock", "List", "A+mkt trades", "A+mkt avg R", "A avg R", "Control avg R", "Option avg (A+mkt)"],
+    tick.map(tk => { const a = stats(T.filter(t => t.ticker === tk && t.strategy === "A+mkt")), b = stats(T.filter(t => t.ticker === tk && t.strategy === "A")),
+      c = stats(T.filter(t => t.ticker === tk && t.strategy === "Control"));
+      return [tk, basketOf(tk) === "core" ? "Core" : "Research", a.n, {t:fmtR(a.avg), c:cls(a.avg)}, {t:fmtR(b.avg), c:cls(b.avg)}, {t:fmtR(c.avg), c:cls(c.avg)}, {t:fmtPct(a.optAvg), c:cls(a.optAvg)}]; }), 2);
+
+  // recent
+  const rec = [...T].sort((a, b) => (b.date + b.entry_time).localeCompare(a.date + a.entry_time)).slice(0, 30);
+  table("recent", ["Date", "Time", "Strategy", "Stock", "Side", "Entry", "Exit", "Result", "R", "Option", "Paper"],
+    rec.map(t => [t.date.slice(5), t.entry_time, t.strategy, t.ticker, t.direction, t.entry, t.exit, t.exit_reason,
+      {t:fmtR(num(t.R)), c:cls(num(t.R))},
+      t.opt_return === "" ? "—" : {t:fmtPct(num(t.opt_return)) + (t.opt_late === "yes" ? " (late)" : ""), c:t.opt_late === "yes" ? "" : cls(num(t.opt_return))},
+      t.paper || "—"]), 5);
+
+  // days
+  table("days", ["Date", "Start", "End", "Day P&L", "By stock"],
+    [...DAILY].reverse().map(d => [d.date, fmtUsd(num(d.start_equity), false), fmtUsd(num(d.end_equity), false), {t:fmtUsd(num(d.day_pnl)), c:cls(num(d.day_pnl))}, d.by_ticker || "—"]), 1);
+}
+
+document.getElementById("basket").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return; BASKET = b.dataset.b;
+  document.querySelectorAll("#basket button").forEach(x => x.classList.toggle("on", x === b)); render();
+});
+let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(render, 150); });
+Promise.all([load("trades.csv"), load("paper_daily.csv")]).then(([t, d]) => { TRADES = t; DAILY = d.sort((a, b) => a.date.localeCompare(b.date)); render(); });
+</script>
+</body>
+</html>
