@@ -49,7 +49,12 @@ BAR = timedelta(minutes=5)
 
 TRADES_CSV = "trades.csv"
 FIELDS = ["date", "strategy", "ticker", "direction", "entry_time", "entry", "stop", "target",
-          "exit_time", "exit", "exit_reason", "R", "option", "opt_entry_ask", "opt_exit_bid", "opt_return"]
+          "exit_time", "exit", "exit_reason", "R", "option", "opt_entry_ask", "opt_exit_bid", "opt_return",
+          "opt_late"]
+LATE = timedelta(minutes=3)          # option price looked up more than this after entry = not reliable
+PAPER_STRATEGY = "A+mkt"             # the one strategy that places real paper orders
+RISK_PER_TRADE = float(os.environ.get("RISK_PER_TRADE", "20"))   # dollars risked per paper trade
+PAPER_CSV = "paper_daily.csv"
 
 
 # ───────────────────────── API helpers ─────────────────────────
@@ -302,7 +307,27 @@ def log(msg):
     print(f"[{datetime.now(ET):%H:%M:%S}] {msg}", flush=True)
 
 
+def migrate_csv():
+    """If trades.csv was written by an older version (fewer columns), rewrite it with the new header."""
+    if not os.path.exists(TRADES_CSV):
+        return
+    with open(TRADES_CSV) as fh:
+        r = csv.DictReader(fh)
+        if r.fieldnames == FIELDS:
+            return
+        rows = list(r)
+    with open(TRADES_CSV, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=FIELDS)
+        w.writeheader()
+        for row in rows:
+            # Dec 10, 2026: the bot was started by hand ~10:20, so option prices for earlier entries were looked up late
+            if row.get("date") == "2026-12-10" and row.get("entry_time", "99") <= "10:20":
+                row["opt_late"] = "yes"
+            w.writerow({k: row.get(k, "") for k in FIELDS})
+
+
 def write_row(sym, strat, tr):
+    migrate_csv()
     new = not os.path.exists(TRADES_CSV)
     with open(TRADES_CSV, "a", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=FIELDS)
@@ -319,6 +344,7 @@ def write_row(sym, strat, tr):
             "option": tr.get("option") or "",
             "opt_entry_ask": f"{ask:.2f}" if ask else "", "opt_exit_bid": f"{bid:.2f}" if bid is not None else "",
             "opt_return": f"{bid / ask - 1:.3f}" if ask and bid is not None else "",
+            "opt_late": "yes" if tr.get("opt_late") else "",
         })
 
 
@@ -331,7 +357,7 @@ def summary_table(rows):
             if not sel:
                 continue
             rs = [float(r["R"]) for r in sel]
-            opts = [float(r["opt_return"]) for r in sel if r.get("opt_return")]
+            opts = [float(r["opt_return"]) for r in sel if r.get("opt_return") and r.get("opt_late") != "yes"]
             win = 100 * sum(1 for x in rs if x > 0) / len(rs)
             opt = f"{100 * sum(opts) / len(opts):+.0f}% ({len(opts)})" if opts else "-"
             lines.append(f"| {strat} | {d} | {len(rs)} | {win:.0f}% | {sum(rs) / len(rs):+.2f} | {opt} |")
@@ -351,6 +377,100 @@ def write_summary():
             fh.write(text)
 
 
+# ───────────────────────── Paper orders (A+mkt only, shares) ─────────────────────────
+def api_send(method, url, body=None):
+    r = requests.request(method, url, headers=HEADERS, json=body, timeout=30)
+    if r.status_code >= 400:
+        raise RuntimeError(f"{r.status_code}: {r.text[:300]}")
+    return r.json() if r.text else {}
+
+
+def paper_open(sym, tr):
+    """Market order with a bracket (stop + target) so Alpaca exits the instant either is hit."""
+    try:
+        d = tr["dir"]
+        risk = abs(tr["entry"] - tr["stop"])
+        qty = int(RISK_PER_TRADE // risk)
+        acct = api_get(f"{TRADING}/v2/account")
+        bp = float(acct.get("buying_power", 0))
+        price = tr["entry"]
+        if qty * price > bp * 0.95:                       # not enough buying power: shrink to fit
+            qty = int(bp * 0.95 // price)
+        if qty < 1:
+            log(f"      paper order skipped for {sym}: risk ${risk:.2f}/share or buying power ${bp:,.0f} too small")
+            notify(f"PAPER SKIPPED {sym}", f"Not enough buying power (${bp:,.0f}) or risk too large")
+            return
+        order = {"symbol": sym, "qty": str(qty), "side": "buy" if d == 1 else "sell", "type": "market",
+                 "time_in_force": "day", "order_class": "bracket",
+                 "take_profit": {"limit_price": f"{tr['target']:.2f}"},
+                 "stop_loss": {"stop_price": f"{tr['stop']:.2f}"}}
+        o = api_send("POST", f"{TRADING}/v2/orders", order)
+        tr["paper_qty"] = qty
+        log(f"      PAPER {'BUY' if d == 1 else 'SHORT'} {qty} {sym} (order {o.get('id', '')[:8]})")
+        notify(f"PAPER {'BUY' if d == 1 else 'SHORT'} {qty} {sym}",
+               f"Bracket: stop {tr['stop']:.2f} / target {tr['target']:.2f} | risk ~${qty * risk:.0f}")
+    except Exception as e:
+        log(f"      paper order failed for {sym}: {e}")
+        notify(f"PAPER ORDER FAILED {sym}", str(e)[:200])
+
+
+def paper_close_all():
+    """End of day: cancel open orders and flatten every position."""
+    try:
+        api_send("DELETE", f"{TRADING}/v2/positions?cancel_orders=true")
+        log("Paper account: closed all positions and cancelled open orders.")
+        time.sleep(20)                                    # give the closing orders time to fill
+    except Exception as e:
+        log(f"Paper close-all failed: {e}")
+
+
+def paper_day_report(day):
+    """Day P&L from the account (equity vs. yesterday's close) and per-ticker P&L from today's fills."""
+    try:
+        acct = api_get(f"{TRADING}/v2/account")
+        eq, last_eq = float(acct["equity"]), float(acct["last_equity"])
+        fills, token = [], None
+        while True:
+            p = {"date": day.isoformat(), "page_size": 100}
+            if token:
+                p["page_token"] = token
+            page = api_get(f"{TRADING}/v2/account/activities/FILL", p)
+            if not page:
+                break
+            fills += page
+            if len(page) < 100:
+                break
+            token = page[-1]["id"]
+        per = {}
+        for f in fills:
+            amt = float(f["price"]) * float(f["qty"])
+            per[f["symbol"]] = per.get(f["symbol"], 0.0) + (amt if f["side"] in ("sell", "sell_short") else -amt)
+        detail = "; ".join(f"{s} {v:+.2f}" for s, v in sorted(per.items()))
+        new = not os.path.exists(PAPER_CSV)
+        with open(PAPER_CSV, "a", newline="") as fh:
+            w = csv.writer(fh)
+            if new:
+                w.writerow(["date", "start_equity", "end_equity", "day_pnl", "fills", "by_ticker"])
+            w.writerow([day.isoformat(), f"{last_eq:.2f}", f"{eq:.2f}", f"{eq - last_eq:.2f}", len(fills), detail])
+        msg = f"Paper account ({PAPER_STRATEGY}, shares): {eq - last_eq:+.2f} today, equity ${eq:,.2f}"
+        log(msg + (f" | {detail}" if detail else ""))
+        return msg
+    except Exception as e:
+        log(f"Paper report failed: {e}")
+        return None
+
+
+def account_check():
+    a = api_get(f"{TRADING}/v2/account")
+    pos = api_get(f"{TRADING}/v2/positions")
+    print(f"Equity:            ${float(a['equity']):,.2f}")
+    print(f"Buying power:      ${float(a['buying_power']):,.2f}  (multiplier {a.get('multiplier')})")
+    print(f"Shorting enabled:  {a.get('shorting_enabled')}")
+    print(f"Account status:    {a.get('status')}  | trading blocked: {a.get('trading_blocked')}")
+    print(f"Open positions:    {len(pos)}")
+    print(f"Risk per trade:    ${RISK_PER_TRADE:.0f}")
+
+
 # ───────────────────────── Modes ─────────────────────────
 def live():
     now = datetime.now(ET)
@@ -359,8 +479,8 @@ def live():
     if not cal or cal[0]["date"] != today.isoformat():
         log("Market closed today. Nothing to do.")
         return
-    if not (dtime(9, 50) <= now.time() <= dtime(11, 0)):
-        log(f"Started at {now:%H:%M} ET, outside the 9:50-11:00 start window. Exiting.")
+    if not (dtime(9, 54) <= now.time() <= dtime(11, 0)):
+        log(f"Started at {now:%H:%M} ET, outside the 9:54-11:00 start window. Exiting.")
         return
     close_t = dtime.fromisoformat(cal[0]["close"])
     force = (datetime.combine(today, close_t) - timedelta(minutes=15)).time()   # 15:45 bar -> exit 15:50
@@ -372,6 +492,12 @@ def live():
     log("Premarket levels: " + ", ".join(f"{s} {h:.2f}/{l:.2f}" for s, (h, l) in pm.items() if h))
 
     def on_open(sym, strat, tr):
+        late = datetime.now(ET) - tr["entry_time"] > LATE
+        tr["opt_late"] = late
+        if strat == PAPER_STRATEGY and not late:
+            paper_open(sym, tr)
+        elif strat == PAPER_STRATEGY:
+            log("      paper order skipped: signal is from before the bot started")
         try:
             tr["option"] = pick_option(sym, tr["entry"], tr["dir"] == 1, today)
             q = option_quote(tr["option"]) if tr["option"] else None
@@ -413,7 +539,9 @@ def live():
             log(f"Data error (will retry next bar): {e}")
         nxt = datetime.now(ET)
         wait = (BAR.total_seconds() - (nxt.minute % 5) * 60 - nxt.second) + 20   # 20s after each bar closes
-        time.sleep(max(10, wait))
+        left = (stop_at - nxt).total_seconds()
+        time.sleep(max(1, min(max(10, wait), left)))
+    paper_close_all()
     eng.close_all(last)
     log(f"Done for the day: {len(eng.closed)} trades closed.")
     lines = []
@@ -421,6 +549,9 @@ def live():
         rs = [tr["R"] for _, s_, tr in eng.closed if s_ == strat]
         if rs:
             lines.append(f"{strat}: {len(rs)} trades, {sum(1 for r in rs if r > 0)} wins, total {sum(rs):+.1f}R")
+    paper = paper_day_report(today)
+    if paper:
+        lines.append(paper)
     notify(f"Day done: {len(eng.closed)} trades", "\n".join(lines) or "No trades today.")
 
 
@@ -457,7 +588,9 @@ if __name__ == "__main__":
     if not HEADERS["APCA-API-KEY-ID"]:
         sys.exit("Missing APCA_API_KEY_ID / APCA_API_SECRET_KEY (set them as GitHub secrets).")
     mode = sys.argv[1] if len(sys.argv) > 1 else "live"
-    if mode == "ping":
+    if mode == "account":
+        account_check()
+    elif mode == "ping":
         if not NTFY_TOPIC:
             sys.exit("NTFY_TOPIC secret is not set.")
         notify("Paper bot test", "Notifications are working. First real alerts after 10:00 AM ET on a trading day.")
