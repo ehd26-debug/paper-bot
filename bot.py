@@ -50,7 +50,7 @@ BAR = timedelta(minutes=5)
 TRADES_CSV = "trades.csv"
 FIELDS = ["date", "strategy", "ticker", "direction", "entry_time", "entry", "stop", "target",
           "exit_time", "exit", "exit_reason", "R", "option", "opt_entry_ask", "opt_exit_bid", "opt_return",
-          "opt_late"]
+          "opt_late", "paper"]
 LATE = timedelta(minutes=3)          # option price looked up more than this after entry = not reliable
 PAPER_STRATEGY = "A+mkt"             # the one strategy that places real paper orders
 RISK_PER_TRADE = float(os.environ.get("RISK_PER_TRADE", "20"))   # dollars risked per paper trade
@@ -345,6 +345,7 @@ def write_row(sym, strat, tr):
             "opt_entry_ask": f"{ask:.2f}" if ask else "", "opt_exit_bid": f"{bid:.2f}" if bid is not None else "",
             "opt_return": f"{bid / ask - 1:.3f}" if ask and bid is not None else "",
             "opt_late": "yes" if tr.get("opt_late") else "",
+            "paper": tr.get("paper", ""),
         })
 
 
@@ -391,12 +392,14 @@ def paper_open(sym, tr):
         d = tr["dir"]
         risk = abs(tr["entry"] - tr["stop"])
         qty = int(RISK_PER_TRADE // risk)
+        wanted = qty
         acct = api_get(f"{TRADING}/v2/account")
         bp = float(acct.get("buying_power", 0))
         price = tr["entry"]
         if qty * price > bp * 0.95:                       # not enough buying power: shrink to fit
             qty = int(bp * 0.95 // price)
         if qty < 1:
+            tr["paper"] = "skipped: buying power" if wanted >= 1 else "skipped: stop too wide for $%d risk" % RISK_PER_TRADE
             log(f"      paper order skipped for {sym}: risk ${risk:.2f}/share or buying power ${bp:,.0f} too small")
             notify(f"PAPER SKIPPED {sym}", f"Not enough buying power (${bp:,.0f}) or risk too large")
             return
@@ -406,10 +409,12 @@ def paper_open(sym, tr):
                  "stop_loss": {"stop_price": f"{tr['stop']:.2f}"}}
         o = api_send("POST", f"{TRADING}/v2/orders", order)
         tr["paper_qty"] = qty
+        tr["paper"] = f"placed {qty} sh" if qty == wanted else f"shrunk {qty} sh (wanted {wanted})"
         log(f"      PAPER {'BUY' if d == 1 else 'SHORT'} {qty} {sym} (order {o.get('id', '')[:8]})")
         notify(f"PAPER {'BUY' if d == 1 else 'SHORT'} {qty} {sym}",
                f"Bracket: stop {tr['stop']:.2f} / target {tr['target']:.2f} | risk ~${qty * risk:.0f}")
     except Exception as e:
+        tr["paper"] = "failed: " + str(e)[:60].replace(",", ";")
         log(f"      paper order failed for {sym}: {e}")
         notify(f"PAPER ORDER FAILED {sym}", str(e)[:200])
 
@@ -497,6 +502,7 @@ def live():
         if strat == PAPER_STRATEGY and not late:
             paper_open(sym, tr)
         elif strat == PAPER_STRATEGY:
+            tr["paper"] = "skipped: late"
             log("      paper order skipped: signal is from before the bot started")
         try:
             tr["option"] = pick_option(sym, tr["entry"], tr["dir"] == 1, today)
