@@ -9,10 +9,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "replay = test on a past day, ping = test notification, account = check paper account, live = trade today"
+        description: "replay = test one past day, backtest = test a date range, ping = test notification, account = check paper account, live = trade today"
         default: "replay"
       date:
-        description: "Replay date YYYY-MM-DD (leave blank for the last session)"
+        description: "replay: YYYY-MM-DD (blank = last session). backtest: START:END like 2024-01-01:2026-12-11 (blank = 2024 to today)"
         default: ""
 
 permissions:
@@ -43,10 +43,10 @@ jobs:
       - name: Save trade log
         if: always()
         run: |
-          if [ -n "$(git status --porcelain trades.csv paper_daily.csv 2>/dev/null)" ]; then
+          if [ -n "$(git status --porcelain 2>/dev/null | grep -E 'trades.csv|paper_daily.csv|backtest_')" ]; then
             git config user.name "paper-bot"
             git config user.email "paper-bot@users.noreply.github.com"
-            for f in trades.csv paper_daily.csv; do [ -f "$f" ] && git add "$f"; done
+            for f in trades.csv paper_daily.csv backtest_*.csv; do [ -f "$f" ] && git add "$f"; done
             git commit -m "Trade log $(date -u +%F)"
             git push
           fi
