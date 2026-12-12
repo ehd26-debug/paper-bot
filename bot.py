@@ -303,7 +303,12 @@ def notify(title, msg):
         print(f"notify failed: {e}", flush=True)
 
 
+QUIET = False
+
+
 def log(msg):
+    if QUIET:
+        return
     print(f"[{datetime.now(ET):%H:%M:%S}] {msg}", flush=True)
 
 
@@ -476,6 +481,95 @@ def account_check():
     print(f"Risk per trade:    ${RISK_PER_TRADE:.0f}")
 
 
+def backtest(start, end):
+    """Replay every trading day from start to end (stock results only, no options, no account limits)."""
+    global QUIET
+    from collections import defaultdict
+    cal = [c for c in get_calendar(start, end)]
+    if not cal:
+        print("No trading days in that range.")
+        return
+    print(f"Backtesting {len(cal)} trading days: {cal[0]['date']} to {cal[-1]['date']}", flush=True)
+    by_month = defaultdict(list)
+    for c in cal:
+        by_month[c["date"][:7]].append(c)
+    rows = []
+    QUIET = True
+    for month, days in sorted(by_month.items()):
+        d0, d1 = date.fromisoformat(days[0]["date"]), date.fromisoformat(days[-1]["date"])
+        try:
+            bars = get_bars(TICKERS + [MARKET], datetime.combine(d0, dtime(4, 0), ET),
+                            datetime.combine(d1, dtime(16, 0), ET), "sip")
+        except Exception as e:
+            print(f"{month}: data error, skipped ({e})", flush=True)
+            continue
+        per_day = defaultdict(lambda: defaultdict(list))
+        for sym, bl in bars.items():
+            for b in bl:
+                per_day[b["t"].date()][sym].append(b)
+        n_month = 0
+        for c in days:
+            d = date.fromisoformat(c["date"])
+            close_t = dtime.fromisoformat(c["close"])
+            day_bars = per_day.get(d, {})
+            pm, reg = {}, {}
+            for sym in TICKERS + [MARKET]:
+                bl = day_bars.get(sym, [])
+                pre = [b for b in bl if dtime(4, 0) <= b["t"].time() < dtime(9, 30)]
+                pm[sym] = (max(b["h"] for b in pre), min(b["l"] for b in pre)) if pre else (None, None)
+                reg[sym] = [b for b in bl if dtime(9, 30) <= b["t"].time() < close_t]
+            q = reg.get(MARKET) or []
+            mkt_day = "" if not q else ("Up" if q[-1]["c"] > q[0]["o"] else "Down")
+            force = (datetime.combine(d, close_t) - timedelta(minutes=15)).time()
+            eng = Engine(d, pm, force)
+            feed_in_order(eng, reg, set())
+            eng.close_all({s: bl[-1] for s, bl in reg.items() if bl})
+            for sym, strat, tr in eng.closed:
+                rows.append({"date": d.isoformat(), "strategy": strat, "ticker": sym,
+                             "direction": "Long" if tr["dir"] == 1 else "Short",
+                             "entry_time": f"{tr['entry_time']:%H:%M}", "entry": f"{tr['entry']:.2f}",
+                             "stop": f"{tr['stop']:.2f}", "target": f"{tr['target']:.2f}",
+                             "exit_time": f"{tr['exit_time']:%H:%M}", "exit": f"{tr['exit']:.2f}",
+                             "exit_reason": tr["exit_reason"], "R": f"{tr['R']:.2f}", "market_day": mkt_day})
+                n_month += 1
+        print(f"{month}: {len(days)} days, {n_month} trades", flush=True)
+    QUIET = False
+    if not rows:
+        print("No trades.")
+        return
+    name = f"backtest_{cal[0]['date']}_to_{cal[-1]['date']}.csv"
+    with open(name, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+
+    def table(title, key_fn, keys):
+        out = [f"### {title}", "", "| | " + " | ".join(STRATEGIES) + " |", "|---|" + "---|" * len(STRATEGIES)]
+        for k in keys:
+            cells = []
+            for st in STRATEGIES:
+                rs = [float(r["R"]) for r in rows if r["strategy"] == st and key_fn(r) == k]
+                cells.append(f"{len(rs)} tr · {100 * sum(x > 0 for x in rs) / len(rs):.0f}% win · {sum(rs) / len(rs):+.2f}R avg"
+                             if rs else "-")
+            out.append(f"| {k} | " + " | ".join(cells) + " |")
+        return "\n".join(out) + "\n"
+
+    years = sorted({r["date"][:4] for r in rows})
+    text = (f"## Backtest {cal[0]['date']} to {cal[-1]['date']} ({len(cal)} days, {len(rows)} trades)\n\n"
+            "Stock results in R. No options, no slippage, no buying-power limits.\n\n"
+            + table("Overall", lambda r: "All", ["All"])
+            + table("By direction", lambda r: r["direction"], ["Long", "Short"])
+            + table("Market up days vs down days (QQQ close vs open)", lambda r: r["market_day"], ["Up", "Down"])
+            + table("By year", lambda r: r["date"][:4], years)
+            + table("By stock", lambda r: r["ticker"], TICKERS))
+    print(text)
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a") as fh:
+            fh.write(text)
+    print(f"Saved {name}")
+
+
 # ───────────────────────── Modes ─────────────────────────
 def live():
     now = datetime.now(ET)
@@ -601,6 +695,11 @@ if __name__ == "__main__":
             sys.exit("NTFY_TOPIC secret is not set.")
         notify("Paper bot test", "Notifications are working. First real alerts after 10:00 AM ET on a trading day.")
         print("Test notification sent.")
+    elif mode == "backtest":
+        arg = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "2024-01-01:" + date.today().isoformat()
+        a, b = arg.split(":")
+        end = min(date.fromisoformat(b), datetime.now(ET).date() - timedelta(days=1))   # finished days only
+        backtest(date.fromisoformat(a), end)
     elif mode == "replay":
         replay(date.fromisoformat(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None)
     else:
