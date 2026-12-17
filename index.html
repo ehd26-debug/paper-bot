@@ -231,7 +231,8 @@ function render() {
   // capture
   const groups = {"Placed (full size)": r => /^placed/.test(r.paper), "Shrunk to fit": r => /^shrunk/.test(r.paper),
     "Skipped: buying power": r => /buying power/.test(r.paper), "Skipped: stop too wide": r => /too wide/.test(r.paper),
-    "Skipped: late start": r => /late/.test(r.paper), "Failed": r => /^failed/.test(r.paper),
+    "Skipped: late start": r => /late/.test(r.paper),
+    "Skipped: can't short under $2k": r => /shorting not allowed/.test(r.paper) || /not allowed to s/.test(r.paper), "Failed (other)": r => /^failed/.test(r.paper) && !/not allowed to s/.test(r.paper),
     "Before paper orders began": r => !r.paper};
   const amkB = T.filter(t => t.strategy === "A+mkt");
   table("capture", ["Status", "Signals", "Avg R"], Object.entries(groups).map(([name, f]) => { const rs = amkB.filter(f); const st = stats(rs);
