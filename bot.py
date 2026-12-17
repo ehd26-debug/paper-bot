@@ -30,6 +30,23 @@ TICKERS = ["NVDA", "TSLA", "AMD", "META", "AMZN", "AAPL", "MU", "JPM"]
 MARKET = "QQQ"
 STRATEGIES = ["A", "A+mkt", "Control"]
 
+# Strategy variants. The live bot runs LIVE_VARIANTS (+ Control); the backtest runs TEST_VARIANTS (+ Control).
+#   mkt:   None = no market filter, "vwap" = QQQ above/below its VWAP on this bar,
+#          "steady" = QQQ on the same side of its VWAP for the last 3 bars
+#   start: earliest entry time      stop: "candle" (just past the signal candle) or "atr" (0.5 x avg 5-min range further)
+#   vol:   rejection candle volume must be at least this many times the stock's average of its previous bars today
+LIVE_VARIANTS = {"A": {}, "A+mkt": {"mkt": "vwap"}}
+TEST_VARIANTS = {
+    "A": {},
+    "A+mkt": {"mkt": "vwap"},
+    "V1 late": {"mkt": "vwap", "start": dtime(10, 30)},
+    "V2 wide": {"mkt": "vwap", "stop": "atr"},
+    "V3 steady": {"mkt": "steady"},
+    "V4 volume": {"mkt": "vwap", "vol": 1.5},
+    "V5 late+wide+steady": {"mkt": "steady", "start": dtime(10, 30), "stop": "atr"},
+}
+ATR_MULT = 0.5
+
 DATA = "https://data.alpaca.markets"
 TRADING = "https://paper-api.alpaca.markets"
 HEADERS = {
@@ -133,7 +150,8 @@ class TickerState:
         self.pv = self.vol = 0.0        # for VWAP
         self.vwap = None
         self.open_trades = {}           # strategy -> trade dict
-        self.count = {s: 0 for s in STRATEGIES}
+        self.count = {}
+        self.ranges, self.vols, self.sides = [], [], []   # this session's bar ranges, volumes, side of VWAP
 
     def fib(self):
         if self.aH is None:
@@ -153,7 +171,8 @@ def rej_up(b, x):
 
 
 class Engine:
-    def __init__(self, day, premarket, force_exit, on_open=None, on_close=None):
+    def __init__(self, day, premarket, force_exit, on_open=None, on_close=None, variants=None):
+        self.variants = variants or LIVE_VARIANTS
         self.day = day
         self.force_exit = force_exit          # bar START time at whose close everything is exited
         self.state = {s: TickerState(*premarket.get(s, (None, None))) for s in TICKERS + [MARKET]}
@@ -171,6 +190,10 @@ class Engine:
             st.pv += tp * b["v"]
             st.vol += b["v"]
             st.vwap = st.pv / st.vol if st.vol else b["c"]
+            st.prev_ranges, st.prev_vols = st.ranges[-14:], st.vols[-12:]   # previous bars only
+            st.ranges.append(b["h"] - b["l"])
+            st.vols.append(b["v"])
+            st.sides.append(1 if b["c"] > st.vwap else -1 if b["c"] < st.vwap else 0)
         if FIB_START <= t < FIB_END:                         # build the morning-move range
             if st.aH is None or b["h"] > st.aH:
                 st.aH, st.aHi = b["h"], st.n
@@ -203,33 +226,43 @@ class Engine:
         if t < ENTRY_START:
             return
         f = st.fib()
-        in_window = ENTRY_START <= t < ENTRY_END
         a_long = rej_up(b, st.pmL) or (f is not None and rej_up(b, f["f0"]))
         a_short = rej_down(b, st.pmH) or (f is not None and rej_down(b, f["f0"]))
         mkt = self.state[MARKET]
         mkt_up = mkt.vwap is not None and mkt.last_close is not None and mkt.last_close > mkt.vwap
         mkt_dn = mkt.vwap is not None and mkt.last_close is not None and mkt.last_close < mkt.vwap
+        steady_up = len(mkt.sides) >= 3 and all(x == 1 for x in mkt.sides[-3:])
+        steady_dn = len(mkt.sides) >= 3 and all(x == -1 for x in mkt.sides[-3:])
+        pv = getattr(st, "prev_vols", [])
+        vol_ratio = b["v"] / (sum(pv) / len(pv)) if len(pv) >= 3 and sum(pv) > 0 else None
 
         wants = {}
-        if in_window:
-            if a_long:
-                wants["A"] = 1
-            elif a_short:
-                wants["A"] = -1
-            if a_long and mkt_up:
-                wants["A+mkt"] = 1
-            elif a_short and mkt_dn:
-                wants["A+mkt"] = -1
+        for name, v in self.variants.items():
+            if not (v.get("start", ENTRY_START) <= t < ENTRY_END):
+                continue
+            if v.get("vol") and vol_ratio is not None and vol_ratio < v["vol"]:
+                continue
+            m = v.get("mkt")
+            ok_long = m is None or (m == "vwap" and mkt_up) or (m == "steady" and steady_up)
+            ok_short = m is None or (m == "vwap" and mkt_dn) or (m == "steady" and steady_dn)
+            if a_long and ok_long:
+                wants[name] = 1
+            elif a_short and ok_short:
+                wants[name] = -1
         if t == CONTROL_BAR and st.open930 is not None and b["c"] != st.open930:
             wants["Control"] = 1 if b["c"] > st.open930 else -1
 
         levels = [st.pmH, st.pmL] + (list(f.values()) if f else [])
         levels = [x for x in levels if x is not None]
+        pr = getattr(st, "prev_ranges", [])
+        atr = sum(pr) / len(pr) if pr else 0.0
         for strat, d in wants.items():
-            if strat in st.open_trades or st.count[strat] >= MAX_TRADES:
+            if strat in st.open_trades or st.count.get(strat, 0) >= MAX_TRADES:
                 continue
             entry = b["c"]
             buf = entry * STOP_BUF_PCT / 100
+            if self.variants.get(strat, {}).get("stop") == "atr":
+                buf = max(buf, ATR_MULT * atr)
             stop = b["l"] - buf if d == 1 else b["h"] + buf
             risk = abs(entry - stop)
             if risk <= 0:
@@ -244,7 +277,7 @@ class Engine:
             tr = {"dir": d, "entry": entry, "stop": stop, "target": target,
                   "entry_time": b["t"] + BAR, "option": None, "opt_entry_ask": None}
             st.open_trades[strat] = tr
-            st.count[strat] += 1
+            st.count[strat] = st.count.get(strat, 0) + 1
             log(f"OPEN  {strat:7} {sym:5} {'LONG ' if d == 1 else 'SHORT'} @ {entry:.2f}  "
                 f"stop {stop:.2f}  target {target:.2f}")
             if self.on_open:
@@ -419,6 +452,10 @@ def paper_open(sym, tr):
         notify(f"PAPER {'BUY' if d == 1 else 'SHORT'} {qty} {sym}",
                f"Bracket: stop {tr['stop']:.2f} / target {tr['target']:.2f} | risk ~${qty * risk:.0f}")
     except Exception as e:
+        if "not allowed to short" in str(e):
+            tr["paper"] = "skipped: shorting not allowed (equity under $2,000)"
+            log(f"      paper short skipped for {sym}: account can't short below $2,000 equity")
+            return
         tr["paper"] = "failed: " + str(e)[:60].replace(",", ";")
         log(f"      paper order failed for {sym}: {e}")
         notify(f"PAPER ORDER FAILED {sym}", str(e)[:200])
@@ -521,7 +558,7 @@ def backtest(start, end):
             q = reg.get(MARKET) or []
             mkt_day = "" if not q else ("Up" if q[-1]["c"] > q[0]["o"] else "Down")
             force = (datetime.combine(d, close_t) - timedelta(minutes=15)).time()
-            eng = Engine(d, pm, force)
+            eng = Engine(d, pm, force, variants=TEST_VARIANTS)
             feed_in_order(eng, reg, set())
             eng.close_all({s: bl[-1] for s, bl in reg.items() if bl})
             for sym, strat, tr in eng.closed:
@@ -543,31 +580,48 @@ def backtest(start, end):
         w.writeheader()
         w.writerows(rows)
 
-    def table(title, key_fn, keys):
-        out = [f"### {title}", "", "| | " + " | ".join(STRATEGIES) + " |", "|---|" + "---|" * len(STRATEGIES)]
-        for k in keys:
-            cells = []
-            for st in STRATEGIES:
-                rs = [float(r["R"]) for r in rows if r["strategy"] == st and key_fn(r) == k]
-                cells.append(f"{len(rs)} tr · {100 * sum(x > 0 for x in rs) / len(rs):.0f}% win · {sum(rs) / len(rs):+.2f}R avg"
-                             if rs else "-")
-            out.append(f"| {k} | " + " | ".join(cells) + " |")
-        return "\n".join(out) + "\n"
+    names = list(TEST_VARIANTS) + ["Control"]
 
+    def avg(rs):
+        return sum(rs) / len(rs) if rs else None
+
+    def cell(rs, se=False):
+        if not rs:
+            return "-"
+        m = avg(rs)
+        if se and len(rs) > 1:
+            sd = (sum((x - m) ** 2 for x in rs) / (len(rs) - 1)) ** 0.5
+            return f"{m:+.3f}R ± {2 * sd / len(rs) ** 0.5:.3f} ({len(rs)})"
+        return f"{m:+.3f}R ({len(rs)})"
+
+    def pick(strat, cond=lambda r: True):
+        return [float(r["R"]) for r in rows if r["strategy"] == strat and cond(r)]
+
+    lines = ["| Strategy | Trades | Win % | Avg R | BUILD 2024-25 | CHECK 2026 (± = noise range) |", "|---|---|---|---|---|---|"]
+    for n in names:
+        rs = pick(n)
+        if not rs:
+            continue
+        lines.append(f"| {n} | {len(rs)} | {100 * sum(x > 0 for x in rs) / len(rs):.0f}% | {avg(rs):+.3f}R | "
+                     f"{cell(pick(n, lambda r: r['date'] < '2026'))} | {cell(pick(n, lambda r: r['date'] >= '2026'), se=True)} |")
+    lines += ["", "| Strategy | Longs | Shorts | Market up days | Market down days |", "|---|---|---|---|---|"]
+    for n in names:
+        if pick(n):
+            lines.append(f"| {n} | {cell(pick(n, lambda r: r['direction'] == 'Long'))} | {cell(pick(n, lambda r: r['direction'] == 'Short'))} | "
+                         f"{cell(pick(n, lambda r: r['market_day'] == 'Up'))} | {cell(pick(n, lambda r: r['market_day'] == 'Down'))} |")
     years = sorted({r["date"][:4] for r in rows})
-    text = (f"## Backtest {cal[0]['date']} to {cal[-1]['date']} ({len(cal)} days, {len(rows)} trades)\n\n"
-            "Stock results in R. No options, no slippage, no buying-power limits.\n\n"
-            + table("Overall", lambda r: "All", ["All"])
-            + table("By direction", lambda r: r["direction"], ["Long", "Short"])
-            + table("Market up days vs down days (QQQ close vs open)", lambda r: r["market_day"], ["Up", "Down"])
-            + table("By year", lambda r: r["date"][:4], years)
-            + table("By stock", lambda r: r["ticker"], TICKERS))
+    lines += ["", "| Strategy | " + " | ".join(years) + " |", "|---|" + "---|" * len(years)]
+    for n in names:
+        if pick(n):
+            lines.append(f"| {n} | " + " | ".join(cell(pick(n, lambda r, y=y: r["date"][:4] == y)) for y in years) + " |")
+    text = (f"## Variant backtest {cal[0]['date']} to {cal[-1]['date']} ({len(cal)} days, {len(rows)} trades)\n\n"
+            "Stock results in R per trade (number of trades in brackets). No options, no slippage, no buying-power limits.\n"
+            "Judge a change on BUILD first; it only counts if CHECK 2026 agrees.\n\n" + "\n".join(lines) + "\n")
     print(text)
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
         with open(path, "a") as fh:
             fh.write(text)
-    print(f"Saved {name}")
 
 
 # ───────────────────────── Modes ─────────────────────────
